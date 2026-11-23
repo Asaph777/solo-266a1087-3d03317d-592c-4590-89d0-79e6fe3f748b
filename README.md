@@ -76,7 +76,54 @@ python -m pytest
 | POST | `/deliveries/{id}/publish` | 发布；换版则退回 |
 | GET | `/films/{id}/subtitles/latest` | **播出端**：最近一次成功交付的字幕 + 同次待复核片段 |
 | GET | `/films/{id}/subtitles/latest?output_version=N` | 取某个历史发布版本 |
+| GET | `/films/{id}/subtitles` | **播出端分段取用**：按发布版号 + 窗口取相交的字幕与待复核片段 |
+| GET | `/films/{id}/subtitles/window` | 同上，`output_version` 可省略（取最近一次发布） |
+| POST | `/films/{id}/subtitles/window` | 同上，参数放在 JSON body |
+| GET | `/publications/{id}/subtitles` | 按发布 id 分段取用 |
 | GET | `/publications/{id}` | 按发布 id 取冻结副本 |
+
+### 分段取用（播出端只缓存眼下要播的一段）
+
+```bash
+# 发布版 3，成片 [60000, 75000) 这一段
+curl 'localhost:8000/films/1/subtitles?output_version=3&window_start_ms=60000&window_end_ms=75000'
+```
+
+窗口是**左闭右开**：含起点、不含终点。字幕和待复核片段只要与窗口相交就取出，
+裁到窗口内，再**以窗口起点为零**换算时码。
+
+```json
+{
+  "film_id": 1,
+  "output_version": 3,
+  "publication_id": 7,
+  "window_start_ms": 60000,
+  "window_end_ms": 75000,
+  "offset_ms": 60000,
+  "subtitles": [
+    {"occurrence_id": "cue:1:12:1", "occurrence": 1,
+     "source_reel_id": 1, "source_reel_name": "A卷", "line_number": 12,
+     "text": "……", "start_ms": 0, "end_ms": 4000}
+  ],
+  "reviews": [
+    {"occurrence_id": "review:1:13:2", "occurrence": 2,
+     "source_reel_id": 1, "source_reel_name": "A卷", "line_number": 13,
+     "text": "……", "keep_start_ms": 9000, "keep_end_ms": 12000}
+  ]
+}
+```
+
+- **稳定标识**：每条结果带 `occurrence_id`（`cue:<原片号>:<台词编号>:<第几次出现>`，
+  待复核片段为 `review:…`）。跨窗后同一个出现位置的标识不变，播出端可据此接回
+  被窗口切开的一条；同一句原片台词在成片里出现多次时，每次的 `occurrence_id` 不同。
+- **可重复**：`output_version` 明确时，取的是那一版冻结副本；同版同窗重取结果一致，
+  之后有新发布也不受影响。只有 `/subtitles/window` 省略版号时才取最近一次发布。
+- **首次准备**：某版第一次被分段取用时，会先为本版建立局部查询索引（一次整版扫描）。
+  准备在同一个事务里完成，失败则整体回滚并返回 `503 window_index_unavailable`，
+  绝不返回残缺窗口；下次取窗会重试。
+- **小窗不遍历整版**：准备之后，取窗只查与该窗口相交的索引桶，读取的行数随窗口大小
+  而非整版大小增长。索引的空间只随字幕条数增长，不随记录的毫秒跨度增长。
+- **原整版接口照常**：`/films/{id}/subtitles/latest` 与 `/publications/{id}` 不变。
 
 ### 请求示例
 
@@ -132,6 +179,7 @@ curl localhost:8000/films/1/subtitles/latest
 | `edit_tables` / `edit_segments` | 按成片分版本保存的剪辑表 |
 | `deliveries` / `delivery_pins` | 一次交付及其锁定的台词版本 |
 | `publications` / `publication_sources` / `publication_cues` / `publication_reviews` | 成功交付后的不可变冻结副本 |
+| `publication_window_entries` / `publication_window_buckets` / `publication_caches` | 分段取用的局部索引与准备状态（首次取窗时建立） |
 
 发布时把结果写成冻结副本，之后的字幕或剪辑表换版不会改动已经交给播出端的内容。
 
@@ -143,6 +191,7 @@ curl localhost:8000/films/1/subtitles/latest
 
 | 状态码 | 常见 `code` |
 | --- | --- |
-| 404 | `source_reel_not_found`、`film_not_found`、`subtitle_version_not_found`、`no_successful_delivery` |
+| 404 | `source_reel_not_found`、`film_not_found`、`subtitle_version_not_found`、`no_successful_delivery`、`publication_not_found` |
 | 409 | `delivery_stale`、`delivery_not_open`、`source_reel_exists`、`film_exists` |
-| 422 | `validation_error`、`segments_overlap`、`unknown_source_reel` |
+| 422 | `validation_error`、`segments_overlap`、`unknown_source_reel`、`invalid_window` |
+| 503 | `window_index_unavailable` |

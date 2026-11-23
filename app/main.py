@@ -8,17 +8,18 @@ from __future__ import annotations
 import sqlite3
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from . import db, store
-from .errors import NotFound, ServiceError
+from .errors import Invalid, NotFound, ServiceError
 from .schemas import (
     EditTableIn,
     FilmCreate,
     SourceReelCreate,
     SubtitleDocumentIn,
+    SubtitleWindowIn,
 )
 
 
@@ -272,3 +273,189 @@ def latest_film_subtitles(film_id: int, output_version: int | None = None):
         "subtitles": publication["subtitles"],
         "reviews": publication["reviews"],
     }
+
+
+# ---------------------------------------------------------------------------
+# windowed broadcast reads
+# ---------------------------------------------------------------------------
+
+
+def _pick(*values):
+    """First non-``None`` value, used to accept parameter aliases."""
+
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+def _window_args(
+    *,
+    output_version: int | None,
+    version: int | None,
+    publication_version: int | None,
+    window_start_ms: int | None,
+    start_ms: int | None,
+    window_end_ms: int | None,
+    end_ms: int | None,
+    require_version: bool,
+) -> tuple[int | None, int, int]:
+    """Resolve common window query aliases and validate the required ones."""
+
+    resolved_version = _pick(output_version, version, publication_version)
+    resolved_start = _pick(window_start_ms, start_ms)
+    resolved_end = _pick(window_end_ms, end_ms)
+
+    if require_version and resolved_version is None:
+        raise Invalid(
+            "version_required",
+            "output_version is required (alias: version / publication_version)",
+        )
+    if resolved_start is None or resolved_end is None:
+        raise Invalid(
+            "window_required",
+            "window_start_ms and window_end_ms are required (aliases: start_ms / end_ms)",
+        )
+    if resolved_start < 0:
+        raise Invalid(
+            "invalid_window",
+            "window_start_ms must not be negative",
+            details={"window_start_ms": resolved_start},
+        )
+    return resolved_version, resolved_start, resolved_end
+
+
+def _serve_window(
+    conn: sqlite3.Connection,
+    film_id: int,
+    output_version: int | None,
+    window_start_ms: int,
+    window_end_ms: int,
+) -> dict:
+    publication = store.publication_for_version(conn, film_id, output_version)
+    return store.publication_window(
+        conn, publication["id"], window_start_ms, window_end_ms
+    )
+
+
+@app.get("/films/{film_id}/subtitles")
+def film_subtitles_window(
+    film_id: int,
+    output_version: int | None = Query(
+        None, ge=1, description="发布版号（成片字幕的 output_version）"
+    ),
+    version: int | None = Query(None, ge=1, description="output_version 的别名"),
+    publication_version: int | None = Query(
+        None, ge=1, description="output_version 的别名"
+    ),
+    window_start_ms: int | None = Query(None, ge=0, description="窗口起点毫秒（含）"),
+    start_ms: int | None = Query(None, ge=0, description="window_start_ms 的别名"),
+    window_end_ms: int | None = Query(None, description="窗口终点毫秒（不含）"),
+    end_ms: int | None = Query(None, description="window_end_ms 的别名"),
+):
+    """Broadcast window: cues and review pieces intersecting one window.
+
+    The window is ``[window_start_ms, window_end_ms)``.  Everything returned is
+    clipped to the window and rebased so the window start becomes 0.  Each
+    entry carries ``occurrence_id``, stable across windows for the same
+    occurrence of a line in the finished film.
+    """
+
+    output_version, window_start_ms, window_end_ms = _window_args(
+        output_version=output_version,
+        version=version,
+        publication_version=publication_version,
+        window_start_ms=window_start_ms,
+        start_ms=start_ms,
+        window_end_ms=window_end_ms,
+        end_ms=end_ms,
+        require_version=True,
+    )
+    with db.read_conn() as conn:
+        return _serve_window(
+            conn, film_id, output_version, window_start_ms, window_end_ms
+        )
+
+
+@app.get("/films/{film_id}/subtitles/window")
+def film_subtitles_window_named(
+    film_id: int,
+    output_version: int | None = Query(
+        None, ge=1, description="发布版号；省略则取最近一次成功发布"
+    ),
+    version: int | None = Query(None, ge=1, description="output_version 的别名"),
+    publication_version: int | None = Query(
+        None, ge=1, description="output_version 的别名"
+    ),
+    window_start_ms: int | None = Query(None, ge=0, description="窗口起点毫秒（含）"),
+    start_ms: int | None = Query(None, ge=0, description="window_start_ms 的别名"),
+    window_end_ms: int | None = Query(None, description="窗口终点毫秒（不含）"),
+    end_ms: int | None = Query(None, description="window_end_ms 的别名"),
+):
+    """Same as ``/subtitles`` but ``output_version`` may default to latest."""
+
+    output_version, window_start_ms, window_end_ms = _window_args(
+        output_version=output_version,
+        version=version,
+        publication_version=publication_version,
+        window_start_ms=window_start_ms,
+        start_ms=start_ms,
+        window_end_ms=window_end_ms,
+        end_ms=end_ms,
+        require_version=False,
+    )
+    with db.read_conn() as conn:
+        return _serve_window(
+            conn, film_id, output_version, window_start_ms, window_end_ms
+        )
+
+
+@app.get("/publications/{publication_id}/subtitles")
+def publication_subtitles_window(
+    publication_id: int,
+    window_start_ms: int | None = Query(None, ge=0, description="窗口起点毫秒（含）"),
+    start_ms: int | None = Query(None, ge=0, description="window_start_ms 的别名"),
+    window_end_ms: int | None = Query(None, description="窗口终点毫秒（不含）"),
+    end_ms: int | None = Query(None, description="window_end_ms 的别名"),
+):
+    """Window read pinned directly to one frozen publication id."""
+
+    _, window_start_ms, window_end_ms = _window_args(
+        output_version=None,
+        version=None,
+        publication_version=None,
+        window_start_ms=window_start_ms,
+        start_ms=start_ms,
+        window_end_ms=window_end_ms,
+        end_ms=end_ms,
+        require_version=False,
+    )
+    with db.read_conn() as conn:
+        return store.publication_window(
+            conn, publication_id, window_start_ms, window_end_ms
+        )
+
+
+@app.post("/films/{film_id}/subtitles/window")
+def film_subtitles_window_body(film_id: int, body: SubtitleWindowIn):
+    """Window read with the parameters in a JSON body.
+
+    Accepts ``output_version``/``version``/``publication_version`` and
+    ``window_start_ms``/``window_end_ms`` (or ``start_ms``/``end_ms``), so a
+    broadcast client can use whichever names it already has.
+    """
+
+    output_version, window_start_ms, window_end_ms = _window_args(
+        output_version=body.output_version,
+        version=body.version,
+        publication_version=body.publication_version,
+        window_start_ms=body.window_start_ms,
+        start_ms=body.start_ms,
+        window_end_ms=body.window_end_ms,
+        end_ms=body.end_ms,
+        require_version=False,
+    )
+    with db.read_conn() as conn:
+        return _serve_window(
+            conn, film_id, output_version, window_start_ms, window_end_ms
+        )

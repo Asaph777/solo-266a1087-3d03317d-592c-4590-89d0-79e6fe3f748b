@@ -66,3 +66,22 @@ class EditTableIn(StrictModel):
     segments: list[EditSegmentIn] = Field(
         min_length=1, description="剪辑表各段；顺序不限，成片上必须互不重叠"
     )
+
+
+class SubtitleWindowIn(StrictModel):
+    """A window read requested in a JSON body.
+
+    ``output_version`` may be omitted to read the latest publication.  The
+    alternate spellings are accepted so older broadcast clients can keep their
+    own field names.
+    """
+
+    output_version: int | None = Field(None, ge=1, description="发布版号")
+    version: int | None = Field(None, ge=1, description="output_version 的别名")
+    publication_version: int | None = Field(
+        None, ge=1, description="output_version 的别名"
+    )
+    window_start_ms: int | None = Field(None, ge=0, description="窗口起点毫秒（含）")
+    window_end_ms: int | None = Field(None, description="窗口终点毫秒（不含）")
+    start_ms: int | None = Field(None, ge=0, description="window_start_ms 的别名")
+    end_ms: int | None = Field(None, description="window_end_ms 的别名")

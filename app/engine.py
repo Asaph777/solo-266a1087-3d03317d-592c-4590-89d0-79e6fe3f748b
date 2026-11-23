@@ -164,6 +164,23 @@ def build_blocks(segments: Iterable[Segment]) -> list[Block]:
     return blocks
 
 
+def clip_to_window(
+    start_ms: int, end_ms: int, window_start_ms: int, window_end_ms: int
+) -> tuple[int, int] | None:
+    """Clip a half-open interval to a window, or ``None`` if they do not meet.
+
+    Intersection uses the same half-open rule as everywhere else: an interval
+    ending exactly at the window start, or starting exactly at the window end,
+    does not intersect.
+    """
+
+    clipped_start = max(start_ms, window_start_ms)
+    clipped_end = min(end_ms, window_end_ms)
+    if clipped_start >= clipped_end:
+        return None
+    return clipped_start, clipped_end
+
+
 def compute(
     segments: Sequence[Segment],
     subtitles: Mapping[int, Sequence[Line]],

@@ -31,3 +31,7 @@ class Conflict(ServiceError):
 
 class Invalid(ServiceError):
     status_code = 422
+
+
+class Unavailable(ServiceError):
+    status_code = 503

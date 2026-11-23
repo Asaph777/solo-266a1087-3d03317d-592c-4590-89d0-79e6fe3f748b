@@ -141,6 +141,49 @@ CREATE TABLE IF NOT EXISTS publication_reviews (
     keep_start_ms   INTEGER NOT NULL,
     keep_end_ms     INTEGER NOT NULL
 );
+
+-- 分段取用的局部索引: one row per cue/review, plus a multi-level bucket
+-- directory over their finished-film intervals.  Each interval is filed under
+-- the coarsest level whose bucket is at least as long as the interval, so it
+-- lands in at most two buckets at exactly one level: the directory stays O(1)
+-- rows per entry no matter how large its timecodes or span are.  A window
+-- query probes one bucket per level plus the fine buckets it actually covers,
+-- so reading a small window never scans the whole publication.
+CREATE TABLE IF NOT EXISTS publication_window_entries (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    publication_id  INTEGER NOT NULL REFERENCES publications(id) ON DELETE CASCADE,
+    kind            TEXT    NOT NULL CHECK (kind IN ('cue', 'review')),
+    ordinal         INTEGER NOT NULL,
+    occurrence      INTEGER NOT NULL,
+    occurrence_id   TEXT    NOT NULL,
+    start_ms        INTEGER NOT NULL,
+    end_ms          INTEGER NOT NULL,
+    source_reel_id  INTEGER NOT NULL,
+    source_reel_name TEXT   NOT NULL,
+    line_number     INTEGER NOT NULL,
+    text            TEXT    NOT NULL,
+    UNIQUE (publication_id, kind, ordinal),
+    UNIQUE (publication_id, occurrence_id)
+);
+
+CREATE TABLE IF NOT EXISTS publication_window_buckets (
+    publication_id INTEGER NOT NULL REFERENCES publications(id) ON DELETE CASCADE,
+    level          INTEGER NOT NULL,
+    bucket         INTEGER NOT NULL,
+    entry_id       INTEGER NOT NULL REFERENCES publication_window_entries(id)
+                   ON DELETE CASCADE,
+    PRIMARY KEY (publication_id, level, bucket, entry_id)
+) WITHOUT ROWID;
+
+-- 局部查询准备状态: a publication appears here once its window index is
+-- complete.  Preparation runs in the same transaction that writes both the
+-- entries and this marker, so a failure leaves neither behind and the next
+-- window read retries rather than serving a torn view.
+CREATE TABLE IF NOT EXISTS publication_caches (
+    publication_id INTEGER NOT NULL REFERENCES publications(id) ON DELETE CASCADE,
+    prepared_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (publication_id)
+);
 """
 
 

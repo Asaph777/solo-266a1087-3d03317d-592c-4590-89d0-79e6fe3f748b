@@ -21,7 +21,7 @@ from typing import Iterable, Sequence
 
 from . import engine
 from .engine import EditTableError, Line, Segment
-from .errors import Conflict, Invalid, NotFound
+from .errors import Conflict, Invalid, NotFound, Unavailable
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -880,3 +880,407 @@ def list_publications(conn: sqlite3.Connection, film_id: int) -> list[dict]:
         (film_id,),
     )
     return [get_publication(conn, row["id"]) for row in rows]
+
+
+# ---------------------------------------------------------------------------
+# windowed reads
+# ---------------------------------------------------------------------------
+
+#: The window index is built once per publication.  Buckets are aligned to the
+#: power of two nearest each entry's own span, so every entry is filed in at
+#: most two buckets per level and the number of directory rows stays
+#: proportional to the number of entries — never to the size of the timecodes
+#: or to how long an interval is.
+_WINDOW_FINE_BITS = 10
+# Level widths double from 2^10 ms up to 2^62 ms.  Any interval that fits in
+# a signed 64-bit millisecond timecode spans at most two buckets at whichever
+# level is wide enough for it, so the directory never fans out.
+_WINDOW_MAX_LEVELS = 53
+
+
+def _window_levels() -> list[int]:
+    return [1 << (_WINDOW_FINE_BITS + level) for level in range(_WINDOW_MAX_LEVELS)]
+
+
+def _window_buckets(start_ms: int, end_ms: int) -> set[tuple[int, int]]:
+    """Return ``(level, bucket)`` cells that together cover ``[start, end)``.
+
+    The entry is filed at the coarsest level whose bucket is at least as wide
+    as the entry itself, so a long interval never fans out into many rows.
+    """
+
+    span = end_ms - start_ms
+    levels = _window_levels()
+    level = len(levels) - 1
+    for index, width in enumerate(levels):
+        if width >= span:
+            level = index
+            break
+    width = levels[level]
+    first = start_ms // width
+    last = (end_ms - 1) // width
+    if last - first >= 2:
+        # The interval is wider than the bucket at its own level (only
+        # possible above the coarsest level).  Bucket by start instead; the
+        # window probe at the coarsest level will still reach it.  This keeps
+        # the directory size linear in the number of entries, never in how
+        # many buckets a long interval happens to span.
+        return {(len(levels) - 1, first * width // levels[-1])}
+    return {(level, bucket) for bucket in range(first, last + 1)}
+
+
+def _window_probes(window_start_ms: int, window_end_ms: int) -> list[tuple[int, int, int]]:
+    """Return ``(level, first_bucket, last_bucket)`` ranges to consult.
+
+    An entry is filed at exactly one level, in the buckets it spans there.  Any
+    intersecting entry must share one of the window's own buckets at that
+    level, so probing every level's covered bucket range catches it.  Expressed
+    as a range, a window's probe stays small for small windows and never
+    enumerates buckets one by one.
+    """
+
+    probes: list[tuple[int, int, int]] = []
+    for level, width in enumerate(_window_levels()):
+        probes.append(
+            (level, window_start_ms // width, (window_end_ms - 1) // width)
+        )
+    return probes
+
+
+def _cache_ready(conn: sqlite3.Connection, publication_id: int) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM publication_caches WHERE publication_id = ?",
+            (publication_id,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _drop_window_index(conn: sqlite3.Connection, publication_id: int) -> None:
+    """Remove an unfinished or superseded index for one publication."""
+
+    conn.execute(
+        "DELETE FROM publication_window_buckets WHERE publication_id = ?",
+        (publication_id,),
+    )
+    conn.execute(
+        "DELETE FROM publication_window_entries WHERE publication_id = ?",
+        (publication_id,),
+    )
+    conn.execute(
+        "DELETE FROM publication_caches WHERE publication_id = ?",
+        (publication_id,),
+    )
+
+
+def _prepare_window_index(conn: sqlite3.Connection, publication_id: int) -> None:
+    """Build the local window index for one frozen publication, atomically.
+
+    Everything happens in the caller's write transaction: if any step fails,
+    the transaction rolls back and neither entries nor the ready marker exist,
+    so a later read retries instead of seeing a half-built index.  Entries are
+    copied with set operations in SQLite and bucketed in one Python pass over
+    them — still one pass over the publication, never one query per window.
+    """
+
+    _drop_window_index(conn, publication_id)
+
+    # Stable occurrence ids, positive kind 'cue':
+    #   cue:<reel>:<line>:<n>,   n = 1,2,… in finished-film timecode order
+    # Review pieces use 'review:<reel>:<line>:<n>' with their own numbering.
+    # The id depends only on the frozen publication, never on window bounds or
+    # later publications, so the same occurrence carries the same id in every
+    # window, and repeated showings of one source line stay distinct.
+    conn.execute(
+        """
+        INSERT INTO publication_window_entries
+            (publication_id, kind, ordinal, occurrence,
+             occurrence_id, start_ms, end_ms,
+             source_reel_id, source_reel_name, line_number, text)
+        SELECT publication_id, 'cue', ordinal, occurrence,
+               'cue:' || source_reel_id || ':' || line_number || ':' || occurrence,
+               start_ms, end_ms,
+               source_reel_id, source_reel_name, line_number, text
+          FROM (
+              SELECT publication_id, ordinal, source_reel_id, source_reel_name,
+                     line_number, text, start_ms, end_ms,
+                     ROW_NUMBER() OVER (
+                         PARTITION BY source_reel_id, line_number
+                         ORDER BY start_ms, end_ms, ordinal
+                     ) AS occurrence
+                FROM publication_cues
+               WHERE publication_id = ?
+          )
+        """,
+        (publication_id,),
+    )
+    conn.execute(
+        """
+        INSERT INTO publication_window_entries
+            (publication_id, kind, ordinal, occurrence,
+             occurrence_id, start_ms, end_ms,
+             source_reel_id, source_reel_name, line_number, text)
+        SELECT publication_id, 'review', ordinal, occurrence,
+               'review:' || source_reel_id || ':' || line_number || ':' || occurrence,
+               keep_start_ms, keep_end_ms,
+               source_reel_id, source_reel_name, line_number, text
+          FROM (
+              SELECT publication_id, ordinal, source_reel_id, source_reel_name,
+                     line_number, text, keep_start_ms, keep_end_ms,
+                     ROW_NUMBER() OVER (
+                         PARTITION BY source_reel_id, line_number
+                         ORDER BY keep_start_ms, keep_end_ms, ordinal
+                     ) AS occurrence
+                FROM publication_reviews
+               WHERE publication_id = ?
+          )
+        """,
+        (publication_id,),
+    )
+
+    buckets: set[tuple[int, int, int]] = set()
+    long_spans: list[tuple[int, float, int]] = []
+    for row in conn.execute(
+        """
+        SELECT id, start_ms, end_ms
+          FROM publication_window_entries
+         WHERE publication_id = ?
+        """,
+        (publication_id,),
+    ):
+        span = row["end_ms"] - row["start_ms"]
+        if span < _window_levels()[-1]:
+            for level, bucket in _window_buckets(row["start_ms"], row["end_ms"]):
+                buckets.add((level, bucket, row["id"]))
+        else:
+            # Longer than the coarsest bucket: file it once, under the level
+            # at which its start falls.  A window can only meet it in (or
+            # after) that bucket, and the window's own coarse bucket then
+            # picks it up.
+            width = _window_levels()[-1]
+            long_spans.append((row["id"], width, row["start_ms"] // width))
+    conn.executemany(
+        """
+        INSERT INTO publication_window_buckets
+            (publication_id, level, bucket, entry_id)
+        VALUES (?, ?, ?, ?)
+        """,
+        [(publication_id, level, bucket, entry_id) for level, bucket, entry_id in buckets]
+        + [
+            (publication_id, len(_window_levels()) - 1, bucket, entry_id)
+            for entry_id, _, bucket in long_spans
+        ],
+    )
+
+    conn.execute(
+        "INSERT INTO publication_caches (publication_id) VALUES (?)",
+        (publication_id,),
+    )
+
+
+def _ensure_window_index(conn: sqlite3.Connection, publication_id: int) -> None:
+    """Make sure the window index exists and is complete.
+
+    Read requests use a short read connection; when the index is missing they
+    retry on a dedicated write connection, which serialises concurrent first
+    reads.  ``BEGIN IMMEDIATE`` plus the final ``INSERT`` of the ready marker
+    guarantees at most one complete build is visible.
+    """
+
+    if _cache_ready(conn, publication_id):
+        return
+
+    if conn.in_transaction:
+        _prepare_window_index(conn, publication_id)
+        return
+
+    from . import db  # local import keeps this module importable standalone
+
+    # Use the same database file as the caller, even when a caller passed an
+    # explicit path instead of relying on the environment.
+    database_path = None
+    for row in conn.execute("PRAGMA database_list"):
+        if row["name"] == "main" and row["file"]:
+            database_path = row["file"]
+            break
+
+    try:
+        with db.write_conn(database_path) as write_conn:
+            if not _cache_ready(write_conn, publication_id):
+                _prepare_window_index(write_conn, publication_id)
+    except Exception as exc:
+        # The write transaction has been rolled back: no entries and no ready
+        # marker survive, so no partial window can ever be served.  Surface a
+        # retryable service error instead of leaking a broken read.
+        raise Unavailable(
+            "window_index_unavailable",
+            "could not prepare the local window index; no partial window is returned",
+            details={"publication_id": publication_id, "reason": str(exc)},
+        ) from exc
+
+
+def _publication_row(conn: sqlite3.Connection, publication_id: int) -> dict:
+    row = _one(
+        conn,
+        """
+        SELECT p.id, p.film_id, f.name AS film_name, p.delivery_id,
+               p.output_version, p.edit_version, p.created_at
+          FROM publications p
+          JOIN films f ON f.id = p.film_id
+         WHERE p.id = ?
+        """,
+        (publication_id,),
+    )
+    if row is None:
+        raise NotFound(
+            "publication_not_found", f"publication {publication_id} does not exist"
+        )
+    return row
+
+
+def publication_for_version(
+    conn: sqlite3.Connection, film_id: int, output_version: int | None
+) -> dict:
+    """Resolve a publication id, honouring ``None`` as "latest".
+
+    The lookup always runs afresh, so a window read pinned to an explicit
+    output version keeps returning that version's content even after newer
+    publications appear.
+    """
+
+    get_film(conn, film_id)
+    if output_version is None:
+        row = conn.execute(
+            "SELECT id FROM publications WHERE film_id = ? "
+            "ORDER BY output_version DESC LIMIT 1",
+            (film_id,),
+        ).fetchone()
+        missing_message = f"film {film_id} has no successful delivery"
+    else:
+        row = conn.execute(
+            "SELECT id FROM publications WHERE film_id = ? AND output_version = ?",
+            (film_id, output_version),
+        ).fetchone()
+        missing_message = (
+            f"film {film_id} has no successful delivery with output version "
+            f"{output_version}"
+        )
+    if row is None:
+        raise NotFound("no_successful_delivery", missing_message)
+    return _publication_row(conn, int(row["id"]))
+
+
+def publication_window(
+    conn: sqlite3.Connection,
+    publication_id: int,
+    window_start_ms: int,
+    window_end_ms: int,
+) -> dict:
+    """Return the frozen publication's cues/reviews clipped to one window.
+
+    Only entries intersecting ``[window_start_ms, window_end_ms)`` are read,
+    through the prepared bucket index, so the cost of a small window does not
+    grow with the size of the whole publication.  All timecodes in the result
+    are rebased so that ``window_start_ms`` becomes zero.
+    """
+
+    if window_end_ms <= window_start_ms:
+        raise Invalid(
+            "invalid_window",
+            "window_end_ms must be greater than window_start_ms",
+            details={
+                "window_start_ms": window_start_ms,
+                "window_end_ms": window_end_ms,
+            },
+        )
+
+    publication = _publication_row(conn, publication_id)
+    _ensure_window_index(conn, publication_id)
+
+    probes = _window_probes(window_start_ms, window_end_ms)
+    candidate_ids: set[int] = set()
+    for level, first, last in probes:
+        candidate_ids.update(
+            row["entry_id"]
+            for row in conn.execute(
+                """
+                SELECT entry_id
+                  FROM publication_window_buckets
+                 WHERE publication_id = ? AND level = ?
+                   AND bucket BETWEEN ? AND ?
+                """,
+                (publication_id, level, first, last),
+            )
+        )
+
+    rows: list[dict] = []
+    # Keep the result order independent of bucket probing order: read the
+    # clipped candidates back in the publication's own ordinal order.
+    ordered_ids = sorted(candidate_ids)
+    for start in range(0, len(ordered_ids), 500):
+        chunk = ordered_ids[start : start + 500]
+        chunk_placeholders = ", ".join("?" for _ in chunk)
+        rows.extend(
+            _all(
+                conn,
+                f"""
+                SELECT kind, ordinal, occurrence, occurrence_id,
+                       source_reel_id, source_reel_name, line_number, text,
+                       start_ms, end_ms
+                  FROM publication_window_entries
+                 WHERE id IN ({chunk_placeholders})
+                   AND start_ms < ? AND end_ms > ?
+                 ORDER BY kind, start_ms, end_ms, ordinal
+                """,
+                (*chunk, window_end_ms, window_start_ms),
+            )
+        )
+    rows.sort(key=lambda r: (r["kind"], r["start_ms"], r["end_ms"], r["ordinal"]))
+
+    cues: list[dict] = []
+    reviews: list[dict] = []
+    for row in rows:
+        clipped = engine.clip_to_window(
+            row["start_ms"], row["end_ms"], window_start_ms, window_end_ms
+        )
+        if clipped is None:  # pragma: no cover - bucket probe already excludes
+            continue
+        clipped_start, clipped_end = clipped
+        entry = {
+            "occurrence_id": row["occurrence_id"],
+            "occurrence": row["occurrence"],
+            "source_reel_id": row["source_reel_id"],
+            "source_reel_name": row["source_reel_name"],
+            "line_number": row["line_number"],
+            "text": row["text"],
+        }
+        if row["kind"] == "cue":
+            entry["start_ms"] = clipped_start - window_start_ms
+            entry["end_ms"] = clipped_end - window_start_ms
+            cues.append(entry)
+        else:
+            entry["keep_start_ms"] = clipped_start - window_start_ms
+            entry["keep_end_ms"] = clipped_end - window_start_ms
+            reviews.append(entry)
+
+    return {
+        "film_id": publication["film_id"],
+        "film_name": publication["film_name"],
+        "publication_id": publication["id"],
+        "output_version": publication["output_version"],
+        "edit_version": publication["edit_version"],
+        "published_at": publication["created_at"],
+        "window_start_ms": window_start_ms,
+        "window_end_ms": window_end_ms,
+        "offset_ms": window_start_ms,
+        "subtitles": cues,
+        "reviews": reviews,
+    }
+
+
+def ensure_window_index(conn: sqlite3.Connection, publication_id: int) -> None:
+    """Public hook used by the store tests and by explicit preparation."""
+
+    _publication_row(conn, publication_id)
+    _ensure_window_index(conn, publication_id)
